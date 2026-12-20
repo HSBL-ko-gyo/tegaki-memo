@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://hsbl-ko-gyo.github.io/tegaki-memo/sitemap.xml
