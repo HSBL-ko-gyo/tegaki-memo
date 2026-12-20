@@ -1,6 +1,10 @@
+import {openDrafts,loadDraft,storeDraft} from './draft.mjs';
 import {fitImage} from './geometry.mjs';
 const $ = s => document.querySelector(s), canvas = $('#canvas'), paper = $('.paper');
 const ctx = canvas.getContext('2d', {willReadFrequently:true,alpha:false});
+// Keep only user marks here. The visible canvas is the composite used by the picker and PNG export.
+const marks = document.createElement('canvas');
+const ink = marks.getContext('2d', {willReadFrequently:true});
 const key = 'tegaki-memo:draft:v1', pref = 'tegaki-memo:brush:v1';
 const read = (k,d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
 const write = (k,v) => { try { localStorage.setItem(k,JSON.stringify(v)); return true; } catch { return false; } };
@@ -11,25 +15,54 @@ let color = hexValid(initial.color) && normalize(initial.color)!=='#D2C219' ? no
 let thickness = Math.min(64,Math.max(1,Number(initial.thickness)||8));
 let recent = (Array.isArray(initial.recent)?initial.recent:['#152634','#176BEF','#E84C64','#087F71','#FFD43B']).filter(c=>hexValid(c)&&normalize(c)!=='#D2C219').slice(0,5);
 let tool = 'pen', pointer = null, last, timer, hasInk = false, initialized = false, scale = 1, fitFactor = 1;
-let undo = [], redo = [], underlay = null, importing = false;
-function toast(t) { const el=$('.toast'); el.textContent=t; el.hidden=false; clearTimeout(timer); timer=setTimeout(()=>el.hidden=true,1700); }
-function white() { ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height); }
+let undo = [], redo = [], underlay = null, importing = false, db = null;
+function toast(t,duration=1700) { const el=$('.toast'); el.textContent=t; el.hidden=false; clearTimeout(timer); timer=setTimeout(()=>el.hidden=true,duration); }
+function resizeLayers(w,h) {
+ canvas.width=marks.width=w;
+ canvas.height=marks.height=h;
+}
+function render(x=0,y=0,w=canvas.width,h=canvas.height) {
+ if(underlay)ctx.drawImage(underlay,x,y,w,h,x,y,w,h);
+ else {ctx.fillStyle='#fff';ctx.fillRect(x,y,w,h);}
+ ctx.drawImage(marks,x,y,w,h,x,y,w,h);
+}
 function sizeCanvas() {
  const w=Math.max(1,paper.clientWidth), h=Math.max(1,paper.clientHeight);
  if (!initialized) return;
  if (!hasInk && !undo.length && !redo.length && pointer===null) {
   scale=Math.min(2,devicePixelRatio||1,1400/Math.max(w,h));
-  canvas.width=Math.round(w*scale); canvas.height=Math.round(h*scale); white();
+  resizeLayers(Math.round(w*scale),Math.round(h*scale));render();
  }
  const factor=Math.min(w/canvas.width,h/canvas.height);
  fitFactor=factor; canvas.style.width=canvas.width*factor+'px'; canvas.style.height=canvas.height*factor+'px';
 }
-function snapshot() { return {image:ctx.getImageData(0,0,canvas.width,canvas.height),ink:hasInk,underlay}; }
+function snapshot() { return {image:ink.getImageData(0,0,marks.width,marks.height),ink:hasInk,underlay}; }
 function remember() { undo.push(snapshot()); if(undo.length>12)undo.shift(); redo=[]; update(); }
-function restore(s) { ctx.putImageData(s.image,0,0); hasInk=s.ink; underlay=s.underlay; saveDraft(); update(); }
-function move(from,to) { if(pointer!==null||!from.length)return; to.push(snapshot());restore(from.pop()); }
-function saveDraft() { if(!hasInk||underlay){try{localStorage.removeItem(key)}catch{}return;} if(!write(key,{png:canvas.toDataURL('image/png')}))toast('下書き容量の上限です。PNGで保存してください'); }
-function update() { $('#undo').disabled=!undo.length;$('#redo').disabled=!redo.length;$('#clear').disabled=!hasInk; }
+function restore(s) { ink.putImageData(s.image,0,0); hasInk=s.ink; underlay=s.underlay; render();saveDraft();update(); }
+function move(from,to) { if(importing||pointer!==null||!from.length)return; to.push(snapshot());restore(from.pop()); }
+async function saveDraft() {
+ const clearing=!hasInk;
+ // Explicit deletion also covers a legacy draft whose migration could not finish.
+ if(clearing){try{localStorage.removeItem(key);}catch{}}
+ try {
+  if(!db)throw Error('Draft storage unavailable');
+  const draft=clearing?null:{
+   marks:ink.getImageData(0,0,marks.width,marks.height),
+   background:underlay?.getContext('2d').getImageData(0,0,marks.width,marks.height) ?? null,
+  };
+  await storeDraft(db,draft);
+  // Retire the legacy PNG only once the new transaction has committed.
+  if(!clearing){try{localStorage.removeItem(key);}catch{}}
+  return true;
+ }catch{
+  toast(clearing?'下書きを削除できませんでした':'下書きを保存できません。PNGで保存してください',4000);
+  return false;
+ }
+}
+function update() {
+ $('#undo').disabled=importing||!undo.length;$('#redo').disabled=importing||!redo.length;
+ $('#clear').disabled=importing||!hasInk;$('#import').disabled=!initialized||importing;
+}
 function brushUI() { $('#color').style.background=color; $('#size').value=thickness; $('#dot').style.cssText='width:'+Math.min(42,thickness)+'px;height:'+Math.min(42,thickness)+'px;background:'+(tool==='erase'?'white':color)+';border:1px solid '+(tool==='erase'?'#aaa':'#0002'); write(pref,{color,thickness,recent}); }
 function select(t) { tool=t; document.querySelectorAll('[data-tool]').forEach(el=>el.setAttribute('aria-pressed',String(el.dataset.tool===t))); brushUI(); }
 function pick(c, rememberColor=true) {
@@ -40,21 +73,18 @@ function pick(c, rememberColor=true) {
 function locate(e) { const r=canvas.getBoundingClientRect();return [Math.max(0,Math.min(canvas.width-1,(e.clientX-r.left)*canvas.width/r.width)),Math.max(0,Math.min(canvas.height-1,(e.clientY-r.top)*canvas.height/r.height))]; }
 function draw(a,b) {
  const width=thickness/fitFactor*(tool==='erase'?1.55:1);
- if(tool==='erase' && underlay){
-  const dx=b[0]-a[0],dy=b[1]-a[1],r=width/2,length=Math.hypot(dx,dy);
-  ctx.save();
-  ctx.beginPath();
-  if(length){
-   const nx=-dy*r/length,ny=dx*r/length;
-   ctx.moveTo(a[0]+nx,a[1]+ny);ctx.lineTo(a[0]-nx,a[1]-ny);ctx.lineTo(b[0]-nx,b[1]-ny);ctx.lineTo(b[0]+nx,b[1]+ny);ctx.closePath();
-  }
-  for(const [x,y] of length?[a,b]:[a]){ctx.moveTo(x+r,y);ctx.arc(x,y,r,0,Math.PI*2);}
-  ctx.clip();ctx.drawImage(underlay,0,0);ctx.restore();return;
- }
- ctx.lineWidth=width;ctx.lineCap='round';ctx.lineJoin='round';ctx.strokeStyle=ctx.fillStyle=tool==='erase'?'#fff':color;
- ctx.beginPath();
- if(a[0]===b[0]&&a[1]===b[1]){ctx.arc(b[0],b[1],width/2,0,Math.PI*2);ctx.fill();}
- else{ctx.moveTo(...a);ctx.lineTo(...b);ctx.stroke();}
+ ink.globalCompositeOperation=tool==='erase'?'destination-out':'source-over';
+ ink.lineWidth=width;ink.lineCap='round';ink.lineJoin='round';ink.strokeStyle=ink.fillStyle=color;
+ ink.beginPath();
+ if(a[0]===b[0]&&a[1]===b[1]){ink.arc(b[0],b[1],width/2,0,Math.PI*2);ink.fill();}
+ else{ink.moveTo(...a);ink.lineTo(...b);ink.stroke();}
+ // Only repaint the area touched by this segment, including its round caps.
+ const pad=width/2+1;
+ const x=Math.max(0,Math.floor(Math.min(a[0],b[0])-pad));
+ const y=Math.max(0,Math.floor(Math.min(a[1],b[1])-pad));
+ const right=Math.min(canvas.width,Math.ceil(Math.max(a[0],b[0])+pad));
+ const bottom=Math.min(canvas.height,Math.ceil(Math.max(a[1],b[1])+pad));
+ render(x,y,right-x,bottom-y);
  hasInk=true;
 }
 const rgb = c => [1,3,5].map(n=>parseInt(c.slice(n,n+2),16));
@@ -65,14 +95,17 @@ function flood(x,y) {
  const match=i=> Math.abs(a[i*4]-base[0])<=23 && Math.abs(a[i*4+1]-base[1])<=23 && Math.abs(a[i*4+2]-base[2])<=23;
  if(next.every((n,j)=>n===base[j]))return;
  remember();
+ // Match the visible region but never copy pixels from a photo into the marks.
+ const paint=ink.getImageData(0,0,w,h);
  const seen=new Uint8Array(w*h), queue=new Int32Array(w*h);let head=0,tail=1;
  queue[0]=at;seen[at]=1;
  const add=i=>{if(!seen[i]){seen[i]=1;if(match(i))queue[tail++]=i;}};
  while(head<tail){
-  const i=queue[head++], k=i*4; a[k]=next[0];a[k+1]=next[1];a[k+2]=next[2];
+  const i=queue[head++], k=i*4;
+  paint.data[k]=next[0];paint.data[k+1]=next[1];paint.data[k+2]=next[2];paint.data[k+3]=255;
   if(i%w>0)add(i-1); if(i%w<w-1)add(i+1); if(i>=w)add(i-w);if(i<w*(h-1))add(i+w);
  }
- ctx.putImageData(img,0,0);hasInk=true;saveDraft();update();
+ ink.putImageData(paint,0,0);hasInk=true;render();saveDraft();update();
 }
 canvas.addEventListener('pointerdown',e=>{
  if(!initialized||importing||pointer!==null||e.button!==0)return;
@@ -93,23 +126,30 @@ $('#size').oninput=e=>{thickness=Number(e.target.value);brushUI();};
 document.querySelectorAll('[data-tool]').forEach(b=>b.onclick=()=>select(b.dataset.tool));
 $('#undo').onclick=()=>move(undo,redo);$('#redo').onclick=()=>move(redo,undo);
 $('#clear').onclick=()=>{const d=$('#clear-check');d.returnValue='';d.showModal();};
-$('#clear-check').onclose=()=>{if($('#clear-check').returnValue==='clear'&&hasInk){remember();underlay=null;white();hasInk=false;saveDraft();update();}};
+$('#clear-check form').onsubmit=e=>{
+ if(e.submitter?.value!=='clear'||!hasInk)return;
+ remember();underlay=null;ink.clearRect(0,0,marks.width,marks.height);
+ hasInk=false;render();saveDraft();update();
+};
 const imageInput=$('#image-file');
 $('#import').onclick=()=>{if(!importing&&pointer===null)imageInput.click();};
 imageInput.onchange=async()=>{
  const file=imageInput.files?.[0]; imageInput.value='';
  if(!file||importing||pointer!==null||!initialized)return;
- importing=true;const url=URL.createObjectURL(file);
+ const url=URL.createObjectURL(file);importing=true;update();
  try{
   const im=new Image();im.src=url;await im.decode();
   if(!im.naturalWidth||!im.naturalHeight)throw Error('empty image');
   const layer=document.createElement('canvas');layer.width=canvas.width;layer.height=canvas.height;
-  const bg=layer.getContext('2d');bg.fillStyle='#fff';bg.fillRect(0,0,layer.width,layer.height);
+  const bg=layer.getContext('2d',{willReadFrequently:true});bg.fillStyle='#fff';bg.fillRect(0,0,layer.width,layer.height);
   const rect=fitImage(layer.width,layer.height,im.naturalWidth,im.naturalHeight);
   bg.imageSmoothingQuality='high';bg.drawImage(im,...rect);
-  remember();underlay=layer;ctx.drawImage(layer,0,0);hasInk=true;select('pen');saveDraft();update();toast('画像を取り込みました');
+  remember();underlay=layer;hasInk=true;render();select('pen');
+  saveDraft().then(saved=>{
+   if(saved&&underlay===layer)toast('画像と線をこのブラウザに保存しました',3000);
+  });
  }catch{toast('この画像を開けませんでした。PNGかJPEGをお試しください');}
- finally{URL.revokeObjectURL(url);importing=false;}
+ finally{URL.revokeObjectURL(url);importing=false;update();}
 };
 $('#save').onclick=()=>canvas.toBlob(blob=>{
  if(!blob){toast('保存できませんでした');return;}
@@ -139,9 +179,46 @@ $('#color').onclick=()=>{
  palette.showModal();field.blur();
 };
 palette.onclose=()=>{if(palette.returnValue==='apply'&&hexValid(field.value)){pick(normalize(field.value));if(tool==='erase'||tool==='eye')select('pen');}};
-const cached=read(key,null);
-if(cached?.png?.startsWith('data:image/png;base64,')){
- const im=new Image();im.onload=()=>{canvas.width=im.naturalWidth;canvas.height=im.naturalHeight;ctx.drawImage(im,0,0);hasInk=true;initialized=true;sizeCanvas();update();};
- im.onerror=()=>{initialized=true;sizeCanvas();};im.src=cached.png;
-}else{initialized=true;sizeCanvas();}
-new ResizeObserver(sizeCanvas).observe(paper);brushUI();update();
+function restoreDraft({marks:paint,background}) {
+ resizeLayers(paint.width,paint.height);
+ ink.putImageData(paint,0,0);
+ if(background){
+  underlay=document.createElement('canvas');
+  underlay.width=paint.width;underlay.height=paint.height;
+  underlay.getContext('2d',{willReadFrequently:true}).putImageData(background,0,0);
+ }
+ hasInk=true;render();
+}
+
+async function loadLegacyDraft(png) {
+ const im=new Image();im.src=png;await im.decode();
+ resizeLayers(im.naturalWidth,im.naturalHeight);
+ ink.drawImage(im,0,0);
+ // The old PNG had white paper baked in. Expose the new background behind the strokes.
+ const image=ink.getImageData(0,0,marks.width,marks.height),a=image.data;
+ for(let i=0;i<a.length;i+=4)if(a[i]===255&&a[i+1]===255&&a[i+2]===255)a[i+3]=0;
+ ink.putImageData(image,0,0);
+ hasInk=true;render();
+ if(db)saveDraft();
+}
+
+async function start() {
+ update();
+ let draft;
+ try {
+  db=await openDrafts();
+  draft=await loadDraft(db);
+ }catch{
+  db=null;
+  toast('下書きにアクセスできません。PNGで保存してください',4000);
+ }
+ try{
+  if(draft)restoreDraft(draft);
+  else {
+   const legacy=read(key,null);
+   if(legacy?.png?.startsWith('data:image/png;base64,'))await loadLegacyDraft(legacy.png);
+  }
+ }catch{toast('下書きを読み込めませんでした',4000);}
+ initialized=true;sizeCanvas();update();
+}
+new ResizeObserver(sizeCanvas).observe(paper);brushUI();start();
